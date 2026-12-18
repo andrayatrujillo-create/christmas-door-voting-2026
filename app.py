@@ -1,7 +1,7 @@
 import os, hmac, hashlib, secrets
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
-from flask import Flask, request, jsonify, send_from_directory, make_response
+from flask import Flask, request, jsonify, send_from_directory, make_response, Response, render_template_string
 import psycopg
 from psycopg.errors import UniqueViolation
 
@@ -39,6 +39,11 @@ def response_with_cookie(payload,token,code=200):
     res.headers['X-Content-Type-Options']='nosniff'
     return res
 
+def public_status(token):
+    with connect() as conn:
+        already=conn.execute('SELECT door FROM votes WHERE visitor_hash=%s',(digest('browser:'+token),)).fetchone()
+    return {'already_voted':bool(already),'closed':close(),'closes_at':'2026-12-19T07:59:00Z'}
+
 def counts_and_status(token):
     with connect() as conn:
         rows=conn.execute('SELECT door, COUNT(*) FROM votes GROUP BY door').fetchall()
@@ -54,7 +59,7 @@ def health():return jsonify({'ok':True})
 @app.route('/api/results')
 def results():
     token=identifier()
-    return response_with_cookie(counts_and_status(token),token)
+    return response_with_cookie(public_status(token),token)
 
 @app.route('/api/vote',methods=['POST'])
 def vote():
@@ -75,7 +80,17 @@ def vote():
             if close():return response_with_cookie({'error':'Voting has closed.'},token,403)
             conn.execute('INSERT INTO votes(visitor_hash,door) VALUES(%s,%s)',(digest('browser:'+token),door))
     except UniqueViolation:return response_with_cookie({'error':'This browser has already voted.'},token,409)
-    return response_with_cookie(counts_and_status(token),token,201)
+    return response_with_cookie(public_status(token),token,201)
+
+@app.route('/admin/results')
+def admin_results():
+    password=os.environ.get('ADMIN_PASSWORD','')
+    auth=request.authorization
+    if not password or not auth or auth.type!='basic' or not hmac.compare_digest((auth.username or '').encode(),b'admin') or not hmac.compare_digest((auth.password or '').encode(),password.encode()):
+        return Response('Administrator login required.',401,{'WWW-Authenticate':'Basic realm="Contest results", charset="UTF-8"','Cache-Control':'no-store'})
+    data=counts_and_status(identifier())
+    html=render_template_string("""<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>Private contest results</title><style>body{font:16px system-ui;background:#f7f3e9;color:#173c30;max-width:850px;margin:40px auto;padding:16px}table{width:100%;border-collapse:collapse;background:white}td,th{padding:12px;text-align:left;border-bottom:1px solid #ddd}</style><h1>Private contest results</h1><p>{{ data.total_votes }} official votes · {{ 'Closed' if data.closed else 'Open' }}</p><table><tr><th>Door</th><th>Votes</th><th>Share</th></tr>{% for d in data.results|sort(attribute='votes',reverse=true) %}<tr><td>{{ d.number }} — {{ d.title }}</td><td>{{ d.votes }}</td><td>{{ '%.1f'|format(d.percentage) }}%</td></tr>{% endfor %}</table><p>Refresh this page for current results.</p></html>""",data=data)
+    return Response(html,headers={'Cache-Control':'no-store','X-Robots-Tag':'noindex, nofollow'},mimetype='text/html')
 
 @app.route('/')
 def home():return send_from_directory('public','index.html')
